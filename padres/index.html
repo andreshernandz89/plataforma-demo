@@ -453,6 +453,7 @@ async function consultar(){
     let enviadas = [];
     try{ enviadas = JSON.parse(localStorage.getItem('certsol_' + CLAVE_ACTUAL) || '[]'); }catch(e){}
     if(enviadas.length) h += enviadas.map(x => { const kCe = 'ce:' + (x.ts || 0) + ':' + (x.tipo || ''); if(certs.some(c => c.tipo === x.tipo) || !avisoSeVe(kCe, x.ts)) return ''; return '<p class="nota" style="margin:6px 0">' + botonX(kCe) + '🕐 Tu solicitud de ' + esc(TIPOS_CERT[x.tipo] || 'certificado') + ' está <strong>en revisión</strong> (enviada el ' + new Date(x.ts).toLocaleDateString('es-CO') + '). Cuando el colegio verifique el pago, aquí aparecerá el botón de descarga.</p>'; }).join('');
+    if(datos.proxAnio) h += '<p class="nota" style="margin:4px 0">🎓 Como ya está matriculado para el ' + esc(datos.proxAnio.anio) + ', la <strong>constancia de matrícula</strong> saldrá con el grado ' + esc(datos.proxAnio.grado || '') + ' y el año ' + esc(datos.proxAnio.anio) + '.</p>';
     h += '<p style="margin:10px 0 4px"><strong>Pide un certificado nuevo:</strong></p>'
       + '<label for="cert-tipo">Tipo de certificado</label>'
       + '<select id="cert-tipo" style="width:100%;padding:12px;border:1.5px solid #b9c8e4;border-radius:10px;font-size:1.02rem">'
@@ -1285,7 +1286,8 @@ async function enviarSolicitudCert(){
   try{
     const comp = await leerComprobante(f);
     const d = DATOS_ACTUAL;
-    const sol = { ts: Date.now(), estado: 'PENDIENTE', clave: CLAVE_ACTUAL, estudiante: (((d.apellidos || '') + ' ' + (d.nombres || '')).trim()), grado: d.gradoActual || '', docTipo: d.docTipo || '', docNumero: d.docNumero || '', genero: d.genero || '', tipo: tipo, valor: d.precioCert || 12000, comprobante: comp };
+    const proxCert = (tipo === 'matricula' && d.proxAnio) ? d.proxAnio : null;
+    const sol = { ts: Date.now(), estado: 'PENDIENTE', clave: CLAVE_ACTUAL, estudiante: (((d.apellidos || '') + ' ' + (d.nombres || '')).trim()), grado: proxCert ? (proxCert.grado || d.gradoActual || '') : (d.gradoActual || ''), anioDestino: proxCert ? String(proxCert.anio || '') : '', docTipo: d.docTipo || '', docNumero: d.docNumero || '', genero: d.genero || '', tipo: tipo, valor: d.precioCert || 12000, comprobante: comp };
     const r = await fetch(RTDB + '/solicitudesCert.json', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(sol) });
     if(!r.ok) throw new Error('HTTP ' + r.status);
     let idSol = ''; try{ idSol = (await r.clone().json()).name || ''; }catch(e){}
