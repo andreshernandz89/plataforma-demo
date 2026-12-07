@@ -230,6 +230,14 @@ const ETAPAS_PROC = [
 ];
 function esProcesoValido(p){ return !!p && typeof p === 'object' && typeof p.etapa === 'string' && typeof p.nombre === 'string'; }
 function esConsultaValida(d){ return !!d && typeof d === 'object' && !Array.isArray(d) && typeof d.nombres === 'string' && d.nombres.length > 0; }
+function proxAnioHTML(datos){
+  const px = datos && datos.proxAnio;
+  if(!px) return '';
+  return '<div class="card" style="text-align:center;padding:22px 18px;border:1.5px solid #1e9e62"><div style="font-size:2.2rem">🎓</div>'
+    + '<h2 style="margin:8px 0 4px">¡Ya está matriculado para el ' + esc(px.anio) + '!</h2>'
+    + '<p style="margin:4px 0"><strong>' + esc(((datos.apellidos || '') + ' ' + (datos.nombres || '')).trim()) + '</strong> tiene su cupo asegurado en el grado <strong>' + esc(px.grado || '') + '</strong> para el año lectivo ' + esc(px.anio) + '.</p>'
+    + '<p class="nota" style="margin-top:8px">Cuando el año lectivo comience, aquí mismo podrás consultar sus notas, asistencia y pensiones del ' + esc(px.anio) + '.</p></div>';
+}
 function procesoHTML(p){
   const etapa = p.etapa || 'NUEVA';
   let idx = ETAPAS_PROC.findIndex(x => x.k === etapa); if(idx < 0) idx = 0;
@@ -472,7 +480,7 @@ async function consultar(){
     + '</div></div>';
 
 
-  res.innerHTML = (proceso ? procesoHTML(proceso) : '') + h;
+  res.innerHTML = (proceso ? procesoHTML(proceso) : '') + proxAnioHTML(datos) + h;
   pintarSesion();
   res.scrollIntoView({behavior:'smooth'});
 }
