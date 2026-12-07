@@ -480,7 +480,7 @@ async function consultar(){
     + '</div></div>';
 
 
-  res.innerHTML = (proceso ? procesoHTML(proceso) : '') + proxAnioHTML(datos) + h;
+  res.innerHTML = (proceso && !procesoYaCompleto(proceso) ? procesoHTML(proceso) : '') + proxAnioHTML(datos) + h;
   pintarSesion();
   res.scrollIntoView({behavior:'smooth'});
 }
@@ -1060,6 +1060,14 @@ function autorizacionCuerpoHTML(d){
     + '<p style="margin:8px 0 4px">Declaro que conozco y acepto las siguientes condiciones:</p>'
     + '<ul style="margin:6px 0;padding-left:22px">' + conds.map(c => '<li style="text-align:justify;margin-bottom:3px"><strong>' + c[0] + '</strong>' + c[1] + '</li>').join('') + '</ul>'
     + '<p style="text-align:justify">Para constancia, se firma en Barranquilla, a los ' + esc(d.fechaTxt || '______') + '.</p>';
+}
+function procesoYaCompleto(p){
+  // Matriculado y con todo firmado: el proceso terminó y sus tarjetas ya no se muestran
+  // en la consulta (orden de Andres, 2026-12-07). Si falta alguna firma, se siguen mostrando.
+  if(!p || (p.etapa || '') !== 'IMPORTADA') return false;
+  const env = Array.isArray(p.enviosDocs) ? p.enviosDocs : [];
+  return env.some(x => (x.categoria || '') === FIRMA_CATEGORIA && x.estado === 'ATENDIDA')
+      && env.some(x => (x.categoria || '') === CONTRATO_CATEGORIA && x.estado === 'ATENDIDA');
 }
 function firmaAutorizacionHTML(p){
   if(!p || p.tramite === 'ACTUALIZACION') return '';
