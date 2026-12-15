@@ -1069,9 +1069,6 @@ button.btn:hover{ background:var(--azul-osc); }
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-database-compat.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
 <script>
 /* ================= CONFIGURACIÓN ================= */
 const MODULOS = [ ['panel','Panel de control'], ['rector','Panel del rector'], ['instituto','Instituto'], ['cursos','Cursos y estudiantes'], ['asignaturas','Asignaturas y logros'], ['notas','Registro de notas'], ['boletines','Boletines'], ['final','Informe final'], ['asistencia','Asistencia diaria'], ['planeador','Planeador semanal'], ['observador','Observador'], ['tareas','Tareas y actividades'], ['novedades','Novedades del curso'], ['certificados','Certificados'], ['documentos','Documentos'], ['pagos','Matrículas y pensiones'], ['facturacion','Facturación electrónica'], ['nomina','Nómina'], ['transacciones','Transacciones (Wallet)'], ['matriculas','Matrículas'], ['perfiles','Perfiles'], ['archivo','Años anteriores (filtro de año)'] ];
@@ -1092,6 +1089,37 @@ const FB_CONFIG = { apiKey: "AIzaSyCr_l9DYJrPIHBHBxPr7U9teqFwUq3EICU", authDomai
 let FB_AUTH = null, FB_DB = null, NUBE_LISTA = false, ultimoEnvioNube = 0, timerNube = null, CLAVES_VIS = {};
 let CLAVES_PEND = {};
 try{ firebase.initializeApp(FB_CONFIG); FB_AUTH = firebase.auth(); FB_DB = firebase.database(); }catch(e){ console.error('Firebase no cargó', e); }
+/* ============ LIBRERÍAS PESADAS BAJO DEMANDA (2026-12-14) ============
+   JSZip, pdf.js y QRCode solo hacen falta al leer el documento del
+   calendario (Word/PDF) y al dibujar el QR de verificación de los
+   certificados. Antes se descargaban SIEMPRE al abrir la plataforma
+   (~1 MB entre las tres); ahora cargarLib() inyecta el <script> la
+   primera vez que se necesitan y devuelve una promesa. */
+const LIBS_PEREZOSAS = {
+  jszip: { url: 'https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js', global: 'JSZip' },
+  pdfjs: { url: 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js', global: 'pdfjsLib' },
+  qrcode: { url: 'https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js', global: 'QRCode' }
+};
+const _libsPromesas = {};
+function cargarLib(nombre){
+  const def = LIBS_PEREZOSAS[nombre];
+  if(!def) return Promise.resolve(false);
+  if(typeof window !== 'undefined' && typeof window[def.global] !== 'undefined') return Promise.resolve(true);
+  if(_libsPromesas[nombre]) return _libsPromesas[nombre];
+  _libsPromesas[nombre] = new Promise(res => {
+    try{
+      const s = document.createElement('script');
+      s.src = def.url; s.async = true;
+      s.onload = () => {
+        if(nombre === 'pdfjs' && typeof pdfjsLib !== 'undefined' && pdfjsLib.GlobalWorkerOptions) pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+        res(true);
+      };
+      s.onerror = () => { delete _libsPromesas[nombre]; res(false); };
+      (document.head || document.documentElement).appendChild(s);
+    }catch(e){ res(false); }
+  });
+  return _libsPromesas[nombre];
+}
 const CLAVES_NUBE = ['instituto','cursos','estudiantes','notas','extra','parciales','asistencia','planeadores','observadores','perfiles','perfilesEliminados','auditoria','pagos','nomina','facturacion','calendario','cierres','tareas','faltaMarca','faltaAvisos','novedades','cumpleAvisos'];
 function hashDe(v){ try{ return JSON.stringify(v === undefined ? null : v); }catch(e){ return ''; } }
 let hashNube = {};
@@ -1526,6 +1554,22 @@ function procesarMatri(snap){
     const secP = $('tab-panel');
     if(secP && !secP.classList.contains('hidden')) renderPanel();
     if(typeof avisoSonoroDesdeDatos === 'function') avisoSonoroDesdeDatos();
+}
+/* Matrículas y Solicitudes ya NO se descargan en el arranque (2026-12-14):
+   entre las dos suman cientos de registros con comprobantes en base64 y
+   competían con la primera pintura. Se programan unos segundos después de
+   entrar; si antes de eso el usuario abre el Panel, Matrículas o
+   Certificados, esas pantallas las arrancan al instante porque sus renders
+   ya llaman a iniciarMatriculas()/iniciarCertSolicitudes(). */
+let MATRICERT_TIMER = null;
+function programarMatriCert(){
+  if(MATRICERT_TIMER || MATRI_ACTIVO || CERTSOL_ACTIVO) return;
+  MATRICERT_TIMER = setTimeout(()=>{ MATRICERT_TIMER = null; iniciarMatriculas(); iniciarCertSolicitudes(); }, 4000);
+}
+function asegurarMatriCert(){
+  if(MATRI_ACTIVO && CERTSOL_ACTIVO) return;
+  if(MATRICERT_TIMER){ clearTimeout(MATRICERT_TIMER); MATRICERT_TIMER = null; }
+  iniciarMatriculas(); iniciarCertSolicitudes();
 }
 function iniciarMatriculas(){
   if(MATRI_ACTIVO || !FB_DB) return; MATRI_ACTIVO = true;
@@ -2423,6 +2467,7 @@ async function calTextoDeArchivo(file){
     return await new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result || '')); r.onerror = rej; r.readAsText(file); });
   }
   if(nombre.endsWith('.docx')){
+    await cargarLib('jszip');
     if(typeof JSZip === 'undefined') throw new Error('no se pudo cargar el lector de Word (revisa la conexión a internet).');
     const zip = await JSZip.loadAsync(file);
     const doc = zip.file('word/document.xml');
@@ -2433,6 +2478,7 @@ async function calTextoDeArchivo(file){
     return xml.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
   }
   if(nombre.endsWith('.pdf')){
+    await cargarLib('pdfjs');
     if(typeof pdfjsLib === 'undefined') throw new Error('no se pudo cargar el lector de PDF (revisa la conexión a internet).');
     if(pdfjsLib.GlobalWorkerOptions) pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
     const buf = await file.arrayBuffer();
@@ -3078,33 +3124,123 @@ function matriDocsPanelHTML(m){
 async function matriGuardarDocsPadres(mid, solId){
   if(!puedeEditarFicha()){ alert('Tu perfil no puede guardar documentos.'); return; }
   const m = MATRI[mid]; const s = CERTSOL[solId]; if(!m || !s) return;
-  if(!Array.isArray(m.documentos)) m.documentos = [];
-  (s.adjuntos || []).forEach(a => { if(m.documentos.length < DOC_MAX_N) m.documentos.push({ id: 'doc' + Date.now().toString(36) + Math.floor(Math.random() * 1e6).toString(36), nombre: a.nombre || 'documento', tipo: a.tipo || '', b64: a.b64 || '', categoria: s.categoria || 'Otro', fecha: hoyISO(), por: 'Acudiente', origen: 'Padres' }); });
-  if(!Array.isArray(m.docsEnvios)) m.docsEnvios = [];
-  const entrada = { ts: s.ts || Date.now(), estado: 'ATENDIDA', tsResolucion: Date.now(), categoria: s.categoria || 'Documentos', archivos: (s.adjuntos || []).map(a => a.nombre || 'archivo') };
-  m.docsEnvios = m.docsEnvios.filter(x => (x.ts || 0) !== entrada.ts); m.docsEnvios.push(entrada);
-  try{ await FB_DB.ref('matriculas2027/' + mid).update({ documentos: m.documentos, docsEnvios: m.docsEnvios }); }catch(err){}
-  try{ await FB_DB.ref('solicitudesCert/' + solId).update({ estado: 'ATENDIDA', por: (perfilActual() || {}).nombre || '', tsResolucion: Date.now() }); }catch(err){}
-  if(CERTSOL[solId]){ CERTSOL[solId].estado = 'ATENDIDA'; CERTSOL[solId].tsResolucion = Date.now(); }
-  sincronizarProceso2027();
-  renderMatriculas();
-  alert('Documentos guardados en la matrícula. Cuando crees el estudiante, pasarán a su ficha.');
+  if(window.__matriGuardando){ alert('Ya se está guardando una solicitud; espera a que termine.'); return; }
+  window.__matriGuardando = true;
+  const yo = (perfilActual() || {}).nombre || '';
+  const ahora = Date.now();
+  /* Aviso de progreso (2026-12-14): mientras se acepta la solicitud, la página muestra
+     qué está haciendo y el aviso se quita SIEMPRE al terminar (éxito o error). Cada
+     espera larga tiene tiempo máximo: la pantalla nunca queda «actualizando» en
+     silencio, que fue lo que pasó al aceptar los documentos de Maximiliano. */
+  const prog = document.createElement('div');
+  prog.style.cssText = 'position:fixed;left:50%;bottom:22px;transform:translateX(-50%);z-index:9999;background:#1c2b4a;color:#fff;padding:12px 18px;border-radius:10px;box-shadow:0 6px 24px rgba(0,0,0,.35);font-size:14px;max-width:92vw;text-align:center';
+  prog.textContent = '⏳ Guardando los documentos en la matrícula… no cierres esta ventana.';
+  document.body.appendChild(prog);
+  const ponProgreso = t => { try{ prog.textContent = t; }catch(e){} };
+  const quitaProgreso = () => { try{ prog.remove(); }catch(e){} window.__matriGuardando = false; };
+  const conTope = (p, ms) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('La nube tardó demasiado en responder.')), ms || 30000))]);
+  try{
+    /* Los adjuntos que aún vivan como b64 se suben primero a Drive (cuando el puente existe):
+       lo que se guarda en la matrícula queda como enlaces livianos y la escritura a Firebase
+       ya no carga con el peso de los archivos (esa era una causa de fallo silencioso).
+       Cada subida tiene tiempo máximo de 45 s: si Drive no responde, el archivo queda con
+       su respaldo b64 y la migración automática lo sube después; nunca se cuelga.
+       Sin duplicados: el mismo archivo (nombre + tamaño) no se sube ni se guarda dos
+       veces, ni dentro de este envío ni si ya estaba en la matrícula; así, reintentar
+       después de un fallo no duplica documentos. */
+    const claveDoc = a => ((a && a.nombre) || '') + '|' + (((a && a.tam) || (a && a.b64 ? a.b64.length : 0)));
+    const yaEnMatricula = {};
+    (m.documentos || []).forEach(d => { yaEnMatricula[claveDoc(d)] = true; });
+    const vistosEnvio = {};
+    let adjuntos = [];
+    for(const a of (s.adjuntos || [])){
+      if(!a) continue;
+      const cd = claveDoc(a);
+      if(vistosEnvio[cd] || yaEnMatricula[cd]) continue;
+      vistosEnvio[cd] = true;
+      adjuntos.push(a);
+    }
+    if(typeof subirDocADrive === 'function'){
+      const ctxM = (typeof ctxDrive === 'function') ? ctxDrive(2027, (typeof nombreMatriculaDe === 'function' ? nombreMatriculaDe(m) : '')) : null;
+      const subidos = [];
+      const totalSubir = adjuntos.filter(a => a && a.b64 && !a.drive).length;
+      let vanSubir = 0;
+      for(const a of adjuntos){
+        if(a && a.b64 && !a.drive){ vanSubir++; ponProgreso('⏳ Subiendo a Drive el archivo ' + vanSubir + ' de ' + totalSubir + '…'); subidos.push(await subirDocADrive(a, ctxM)); }
+        else subidos.push(a);
+      }
+      adjuntos = subidos;
+    }
+    const quedaronB64 = (typeof subirDocADrive === 'function') ? adjuntos.filter(a => a && a.b64 && !a.drive).length : 0;
+    if(!Array.isArray(m.documentos)) m.documentos = [];
+    adjuntos.forEach(a => { if(m.documentos.length < DOC_MAX_N) m.documentos.push(copiaDocNube(a, { id: 'doc' + Date.now().toString(36) + Math.floor(Math.random() * 1e6).toString(36), categoria: s.categoria || 'Otro', fecha: hoyISO(), por: 'Acudiente', origen: 'Padres' })); });
+    /* Duplicados: el acudiente a veces envía los mismos documentos varias veces. Quedan
+       atendidos TODOS los envíos PENDIENTES del mismo estudiante y la misma categoría,
+       no solo el que se abrió: si no, los demás «reviven» como pendientes al recargar. */
+    const docN = normDocMatricula((m.estudiante || {}).docNumero || '');
+    const catS = s.categoria || 'Documentos';
+    const duplicados = Object.keys(CERTSOL || {}).map(id => Object.assign({ id: id }, CERTSOL[id]))
+      .filter(x => x.id !== solId && x.tipoSolicitud === 'DOCUMENTO' && x.estado === 'PENDIENTE' && docN && normDocMatricula(x.docNumero || '') === docN && (x.categoria || 'Documentos') === catS);
+    if(!Array.isArray(m.docsEnvios)) m.docsEnvios = [];
+    const registrarEntrada = (tsEnvio, catEnvio, archivosEnvio) => {
+      const entrada = { ts: tsEnvio || ahora, estado: 'ATENDIDA', tsResolucion: ahora, categoria: catEnvio || 'Documentos', archivos: archivosEnvio || [] };
+      m.docsEnvios = m.docsEnvios.filter(x => (x.ts || 0) !== entrada.ts); m.docsEnvios.push(entrada);
+    };
+    registrarEntrada(s.ts, catS, adjuntos.map(a => a.nombre || 'archivo'));
+    duplicados.forEach(x => registrarEntrada(x.ts, x.categoria || 'Documentos', (x.adjuntos || []).map(a => a.nombre || 'archivo')));
+    /* Escrituras SIN catch vacío y CON tiempo máximo: si alguna falla o la nube no
+       responde, se avisa y NO se muestra el éxito (antes un await colgado dejaba la
+       página «actualizando» para siempre). */
+    ponProgreso('⏳ Guardando en la matrícula…');
+    try{ await conTope(FB_DB.ref('matriculas2027/' + mid).update({ documentos: m.documentos, docsEnvios: m.docsEnvios }), 30000); }
+    catch(err){
+      /* La escritura pudo llegar aunque la confirmación no: se verifica antes de alarmar. */
+      let llego = false;
+      try{ const sv0 = await conTope(FB_DB.ref('matriculas2027/' + mid + '/docsEnvios').once('value'), 15000); const dv = sv0 ? sv0.val() : null; if(Array.isArray(dv) && dv.some(x => x && x.ts === (s.ts || ahora) && x.tsResolucion === ahora)) llego = true; }catch(eV0){}
+      if(!llego){ quitaProgreso(); alert('No se pudieron guardar los documentos en la matrícula: la nube no respondió.\n\nEl envío sigue pendiente; revisa tu conexión e inténtalo de nuevo (los documentos no se duplican).'); renderMatriculas(); return; }
+    }
+    const idsMarcar = [solId].concat(duplicados.map(x => x.id));
+    const fallos = [];
+    for(const idSol of idsMarcar){
+      try{ await conTope(FB_DB.ref('solicitudesCert/' + idSol).update({ estado: 'ATENDIDA', por: yo, tsResolucion: ahora }), 20000); if(CERTSOL[idSol]){ CERTSOL[idSol].estado = 'ATENDIDA'; CERTSOL[idSol].tsResolucion = ahora; } }
+      catch(err){ fallos.push(idSol); }
+    }
+    if(fallos.length){ quitaProgreso(); alert('Los documentos SÍ quedaron guardados en la matrícula, pero el envío NO quedó marcado como atendido (' + fallos.length + ' registro(s) sin confirmar). Al recargar puede volver a aparecer como pendiente: dale de nuevo «Guardar en la matrícula» (los documentos no se duplican).'); renderMatriculas(); return; }
+    /* Verificación: se relee el envío en la nube; si no consta ATENDIDA, se avisa en vez de celebrar. */
+    try{
+      const snapV = await conTope(FB_DB.ref('solicitudesCert/' + solId).once('value'), 20000);
+      const vV = snapV ? snapV.val() : null;
+      if(!vV || vV.estado !== 'ATENDIDA'){ quitaProgreso(); alert('OJO: guardé los documentos, pero al verificar en la nube el envío NO aparece como atendido. Al recargar puede verse pendiente otra vez: dale de nuevo «Guardar en la matrícula».'); renderMatriculas(); return; }
+    }catch(err){ /* sin verificación posible: las escrituras ya confirmaron una a una */ }
+    sincronizarProceso2027();
+    quitaProgreso();
+    renderMatriculas();
+    alert('Documentos guardados en la matrícula. Cuando crees el estudiante, pasarán a su ficha.' + (quedaronB64 ? '\n\nOJO: ' + quedaronB64 + ' archivo(s) no alcanzaron a subir a Drive y quedaron guardados dentro de la plataforma; la migración automática los sube sola en unos minutos.' : ''));
+  }catch(errGen){
+    quitaProgreso();
+    alert('⚠ Ocurrió un error guardando los documentos: ' + ((errGen && errGen.message) || errGen) + '\nRecarga la página y verifica si quedaron guardados antes de intentarlo de nuevo.');
+  }
 }
+
 async function matriDescartarDocsPadres(mid, solId){
   if(!puedeEditarFicha()){ alert('Tu perfil no puede descartar envíos.'); return; }
   if(!confirm('¿Descartar este envío del acudiente? Los archivos no se guardarán.')) return;
   const m = MATRI[mid]; const s = CERTSOL[solId];
-  try{ await FB_DB.ref('solicitudesCert/' + solId).update({ estado: 'DESCARTADO', por: (perfilActual() || {}).nombre || '', tsResolucion: Date.now() }); }catch(err){}
+  const yo = (perfilActual() || {}).nombre || '';
+  try{ await FB_DB.ref('solicitudesCert/' + solId).update({ estado: 'DESCARTADO', por: yo, tsResolucion: Date.now() }); }
+  catch(err){ alert('No se pudo descartar el envío: ' + (err && err.message ? err.message : err) + '\n\nEl envío sigue pendiente; inténtalo de nuevo.'); return; }
   if(CERTSOL[solId]){ CERTSOL[solId].estado = 'DESCARTADO'; CERTSOL[solId].tsResolucion = Date.now(); }
   if(m && s){
     if(!Array.isArray(m.docsEnvios)) m.docsEnvios = [];
     const entrada = { ts: s.ts || Date.now(), estado: 'DESCARTADO', tsResolucion: Date.now(), categoria: s.categoria || 'Documentos', archivos: (s.adjuntos || []).map(a => a.nombre || 'archivo') };
     m.docsEnvios = m.docsEnvios.filter(x => (x.ts || 0) !== entrada.ts); m.docsEnvios.push(entrada);
-    try{ await FB_DB.ref('matriculas2027/' + mid).update({ docsEnvios: m.docsEnvios }); }catch(err){}
+    try{ await FB_DB.ref('matriculas2027/' + mid).update({ docsEnvios: m.docsEnvios }); }
+    catch(err){ alert('El envío quedó descartado, pero no se pudo guardar la constancia en la matrícula: ' + (err && err.message ? err.message : err)); }
   }
   sincronizarProceso2027();
   renderMatriculas();
 }
+
 const MATRI_ANIO_DESTINO = 2027; /* Año lectivo al que pertenecen TODAS las matrículas de este módulo. */
 function matriCrearEstudiante(id){
   if(MODO_ARCHIVO || (typeof SIMULANDO !== 'undefined' && SIMULANDO)){ alert('Estás en una vista de solo lectura (año anterior o simulación de perfil). Vuelve a tu vista normal para hacer cambios.'); return; }
@@ -3256,7 +3392,126 @@ function matriDevolverAdmitido(id){
   renderMatriculas();
   alert('✅ Solicitud devuelta a Admitidos.');
 }
-function escucharNube(){ if(!FB_DB) return; FB_DB.ref('eduDB').on('value', snap=>{ const datos = snap.val(); if(!datos) return; if(Date.now() - ultimoEnvioNube < 1500) return; const antes = hashDe(dbParaNube()); aplicarDatosNube(datos); if(hashDe(dbParaNube()) === antes) return; const ae = document.activeElement; if(ae && (ae.tagName==='TEXTAREA' || ae.tagName==='SELECT' || ae.tagName==='INPUT')) return; if(!$('app').classList.contains('hidden')){ refrescarSelectsCursos(); renderTodo(); const act = document.querySelector('nav.tabs button.activo'); if(act) verTab(act.dataset.tab); aplicarPermisos(); } }); }
+/* ============ SINCRONIZACIÓN POR CLAVES (2026-12-14) ============
+   Antes se escuchaba TODO el nodo de datos: la base completa bajaba dos
+   veces al entrar (la lectura inicial del ingreso + el primer snapshot del
+   listener) y CADA cambio de cualquier usuario la re-descargaba entera en
+   todos los equipos abiertos. Ahora cada clave de CLAVES_NUBE tiene su
+   propio listener y solo baja la rama que cambió:
+   - El eco de lo que este mismo equipo subió se ignora: si el hash del
+     snapshot ya es el que hashNube conoce, no se reaplica ni se repinta.
+   - hashNube[clave] se recalcula SOLO para la clave que llegó.
+   - En la primera ronda, si el usuario alcanzó a editar una clave antes de
+     que llegara su primer snapshot, se conserva su edición local y la
+     diferencia queda pendiente de subir (hashNube guarda el hash de la
+     nube, así guardarNube la detecta y la sube al cerrar la ronda).
+   - Al cambiar una clave solo se repinta la pestaña visible, y solo si esa
+     clave la afecta (antes se repintaban los 6 módulos con cada cambio). */
+const NODO_DB = 'eduDB';
+let NUBE_ESCUCHANDO = false, NUBE_RONDA_COMPLETA = false, NUBE_CLAVES_RECIBIDAS = {};
+let hashLocalInicial = null;
+let _promPerfilesNube = null, _resPerfilesNube = null, _promRondaNube = null, _resRondaNube = null;
+function promesaPerfilesNube(){ if(!_promPerfilesNube) _promPerfilesNube = new Promise(res => { _resPerfilesNube = res; }); return _promPerfilesNube; }
+function promesaRondaNube(){ if(!_promRondaNube) _promRondaNube = new Promise(res => { _resRondaNube = res; }); return _promRondaNube; }
+function capturarHashLocalInicial(){ try{ const d = dbParaNube(); hashLocalInicial = {}; CLAVES_NUBE.forEach(k => { hashLocalInicial[k] = hashDe(d[k]); }); }catch(e){} }
+const CLAVE_AFECTA_TABS = {
+  instituto: ['panel','instituto','certificados','boletines','final','certpadres','documentos','rector','miperfil'],
+  cursos: ['panel','cursos','asignaturas','notas','boletines','final','asistencia','planeador','observador','rector'],
+  estudiantes: ['panel','cursos','notas','boletines','final','asistencia','observador','pagos','certificados','certpadres','documentos','transacciones','rector'],
+  notas: ['panel','notas','boletines','final','rector'],
+  extra: ['panel','notas','boletines','final'],
+  parciales: ['panel','notas','boletines'],
+  asistencia: ['panel','asistencia','boletines'],
+  planeadores: ['panel','planeador'],
+  observadores: ['panel','observador','boletines','final'],
+  perfilesEliminados: ['perfiles'],
+  auditoria: ['panel','rector'],
+  pagos: ['panel','pagos','facturacion','transacciones','certificados','certpadres'],
+  nomina: ['nomina','facturacion'],
+  facturacion: ['facturacion','nomina'],
+  calendario: ['panel','calendario'],
+  cierres: ['panel','notas','boletines','final'],
+  tareas: ['tareas','panel'],
+  faltaMarca: ['asistencia','panel'],
+  faltaAvisos: ['panel','asistencia'],
+  novedades: ['novedades','panel'],
+  cumpleAvisos: ['panel']
+};
+function postAplicarNube(){
+  if(typeof respaldoAutomatico === 'function') respaldoAutomatico();
+  if(typeof autoArchivarAnioAnterior === 'function') autoArchivarAnioAnterior();
+  if(typeof fusionarPagosWallet === 'function') fusionarPagosWallet();
+  if(typeof programarSyncInicialConsulta === 'function') programarSyncInicialConsulta();
+  if(typeof programarMigracionDrive === 'function') programarMigracionDrive();
+  if(typeof programarSyncConsultaAuto === 'function') programarSyncConsultaAuto();
+  guardarCopiaLocal();
+}
+function repintarTrasClaveNube(clave){
+  const app = $('app'); if(!app || app.classList.contains('hidden')) return;
+  const ae = document.activeElement;
+  if(ae && (ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT' || ae.tagName === 'INPUT')) return;
+  const act = document.querySelector('nav.tabs button.activo');
+  if(!act || !act.dataset || !act.dataset.tab) return;
+  const tab = act.dataset.tab;
+  if(clave === 'perfiles'){ aplicarPermisos(); verTab(tab); return; }
+  if(clave && CLAVE_AFECTA_TABS[clave] && CLAVE_AFECTA_TABS[clave].indexOf(tab) < 0) return;
+  if(clave === 'cursos' || clave === 'estudiantes' || clave === 'instituto') refrescarSelectsCursos();
+  verTab(tab);
+}
+function marcarClaveRecibida(clave){
+  if(NUBE_CLAVES_RECIBIDAS[clave]) return;
+  NUBE_CLAVES_RECIBIDAS[clave] = true;
+  if(clave === 'perfiles' && _resPerfilesNube){ _resPerfilesNube(true); _resPerfilesNube = null; }
+  if(!NUBE_RONDA_COMPLETA && CLAVES_NUBE.every(k => NUBE_CLAVES_RECIBIDAS[k])){
+    NUBE_RONDA_COMPLETA = true; NUBE_LISTA = true;
+    if(_resRondaNube){ _resRondaNube(true); _resRondaNube = null; }
+    postAplicarNube();
+    programarGuardarNube();
+    repintarTrasClaveNube(null);
+  }
+}
+function aplicarClaveNube(clave, valor){
+  if (typeof MODO_ARCHIVO !== 'undefined' && MODO_ARCHIVO) return;
+  const entrante = (valor === undefined ? null : valor);
+  const hEntrante = hashDe(entrante);
+  const primeraVez = !NUBE_CLAVES_RECIBIDAS[clave];
+  if(hEntrante === hashNube[clave]){ if(primeraVez) marcarClaveRecibida(clave); return; }
+  if(primeraVez && hashLocalInicial){
+    const hLocalActual = hashDe(dbParaNube()[clave]);
+    if(hLocalActual !== hashLocalInicial[clave] && hEntrante !== hLocalActual){
+      /* Editada localmente mientras llegaba la primera ronda: se conserva la
+         edición y queda pendiente de subir al cerrar la ronda. */
+      hashNube[clave] = hEntrante;
+      marcarClaveRecibida(clave);
+      return;
+    }
+  }
+  if(clave === 'perfiles' && Array.isArray(entrante)){
+    /* La nube no guarda el campo «clave» de cada perfil (es solo local):
+       se conserva el que tenga la copia de este equipo. */
+    const clavesLocales = {};
+    (DB.perfiles || []).forEach(p => { if(p && p.id && p.clave) clavesLocales[p.id] = p.clave; });
+    entrante.forEach(p => { if(p && p.id && !p.clave && clavesLocales[p.id]) p.clave = clavesLocales[p.id]; });
+  }
+  DB[clave] = entrante;
+  if(!Array.isArray(DB.tareas)) DB.tareas = [];
+  saneamientoNube();
+  if(clave === 'estudiantes') nombresEnMayuscula();
+  NUBE_YA_APLICO = true;
+  hashNube[clave] = hashDe(dbParaNube()[clave]);
+  const enPrimeraRonda = !NUBE_RONDA_COMPLETA;
+  marcarClaveRecibida(clave);
+  if(!enPrimeraRonda){ postAplicarNube(); repintarTrasClaveNube(clave); }
+}
+function escucharNube(){
+  if(!FB_DB || NUBE_ESCUCHANDO) return; NUBE_ESCUCHANDO = true;
+  capturarHashLocalInicial();
+  promesaPerfilesNube(); promesaRondaNube();
+  CLAVES_NUBE.forEach(clave => {
+    FB_DB.ref(NODO_DB + '/' + clave).on('value', snap => { aplicarClaveNube(clave, snap.val()); }, err => { console.warn('Sin sincronización en vivo para «' + clave + '»:', err && err.message); marcarClaveRecibida(clave); });
+  });
+  FB_DB.ref(NODO_DB + '/demo').on('value', snap => { const v = !!snap.val(); if(DB.demo !== v){ DB.demo = v; if(typeof actualizarBannerDemo === 'function') actualizarBannerDemo(); } });
+}
 function restablecerClavePerfil(id){ const p = perfiles().find(x=>x.id===id); if(!p) return; alert('La contraseña de ' + p.nombre + ' solo la puede cambiar ella misma en «Mi perfil». Si la olvidó y no puede entrar, avísame por el chat y se la restablezco desde la consola.'); }
 async function sincronizarCorreoPerfil(p, nuevo){
   if(!nuevo || nuevo === (p.email || '')) return true;
@@ -3433,6 +3688,7 @@ async function cargarDesdeIDB(){
     if(!d || !d.instituto || !d.cursos) return;
     if(!d.parciales) d.parciales = {};
     DB = d;
+    if(typeof capturarHashLocalInicial === 'function' && typeof NUBE_ESCUCHANDO !== 'undefined' && NUBE_ESCUCHANDO && !NUBE_RONDA_COMPLETA) capturarHashLocalInicial();
     const app = $('app');
     if(app && !app.classList.contains('hidden')){
       refrescarSelectsCursos(); renderTodo();
@@ -3519,6 +3775,10 @@ function registrarCambio(detalle){ const p = perfilActual(); const a = auditoria
 function nombreEst(id){ const e = DB.estudiantes.find(x=>x.id===id); return e ? e.nombre : id; }
 function nombreAsig(estId, asigId){ const e = DB.estudiantes.find(x=>x.id===estId); const c = e ? cursoDe(e.cursoId) : null; const a = c ? asignaturasDe(c).find(x=>x.id===asigId) : null; return a ? a.nombre : asigId; }
 function correoDeUsuario(u){ return normNombre(String(u || '')).toLowerCase().replace(/\s+/g,'') + '@plataforma.local'; }
+/* Tiempo máximo para los pasos del ingreso (2026-12-14): si la nube no responde,
+   la espera se corta con el centinela '__TOPE__' y el llamador avisa; la pantalla
+   de ingreso NUNCA se queda en «Ingresando…» para siempre. */
+function conTopeIngreso(p, ms){ return Promise.race([Promise.resolve(p), new Promise(res => setTimeout(() => res('__TOPE__'), ms || 30000))]); }
 async function correoDeIngreso(usu){
   if(FB_DB){ try{ const s = await FB_DB.ref('loginMap/' + usu).once('value'); if(s.val()) return s.val(); }catch(e){} }
   return correoDeUsuario(usu);
@@ -3532,10 +3792,18 @@ async function entrar(){
   $('gate-error').textContent = 'Ingresando…';
   const btnEntrar = $('gate-btn'); if(btnEntrar) btnEntrar.disabled = true;
   window._ultimaClave = pass;
+  /* Aviso visible si el ingreso tarda (2026-12-14): antes, si la lectura del
+     registro de ingreso o el propio ingreso se colgaban, la pantalla se quedaba
+     en «Ingresando…» sin error y con el botón deshabilitado para siempre. */
+  const avisoTarda = setTimeout(() => { const ge = $('gate-error'); if(ge && ge.textContent === 'Ingresando…') ge.textContent = 'Ingresando… la nube está respondiendo lento; no cierres esta ventana.'; }, 15000);
   try{
-    const correo = await correoDeIngreso(usu);
-    await FB_AUTH.signInWithEmailAndPassword(correo, pass);
+    let correo = await conTopeIngreso(correoDeIngreso(usu), 20000);
+    if(correo === '__TOPE__' || !correo) correo = correoDeUsuario(usu);
+    const cred = await conTopeIngreso(FB_AUTH.signInWithEmailAndPassword(correo, pass), 45000);
+    clearTimeout(avisoTarda);
+    if(cred === '__TOPE__'){ window._ultimaClave = null; if(btnEntrar) btnEntrar.disabled = false; $('gate-error').textContent = 'El ingreso está tardando demasiado en responder. Revisa tu conexión e inténtalo de nuevo.'; return; }
   }catch(err){
+    clearTimeout(avisoTarda);
     console.error(err);
     window._ultimaClave = null;
     if(btnEntrar) btnEntrar.disabled = false;
@@ -3670,6 +3938,7 @@ function verTab(tab){
   if(tab==='perfiles'){ if(!puedeModulo('perfiles')) return; }
   else if(tab!=='miperfil' && !puedeModulo(tab)) return;
   document.querySelectorAll('nav.tabs button').forEach(b=>b.classList.toggle('activo', b.dataset.tab===tab));
+  if(tab === 'panel' || tab === 'matriculas' || tab === 'certpadres') asegurarMatriCert();
   expandirGrupoDe(tab);
   $('user-chip').classList.toggle('en-miperfil', tab==='miperfil');
   ['panel','rector','certificados','pagos','facturacion','nomina','instituto','cursos','asignaturas','notas','boletines','final','asistencia','planeador','observador','tareas','novedades','perfiles','miperfil','matriculas','transacciones','calendario','certpadres','documentos'].forEach(t=>$('tab-'+t).classList.toggle('hidden', t!==tab));
@@ -4886,6 +5155,8 @@ let PANEL_CAMBIOS_ABIERTO = false;
 function toggleCambios(){ PANEL_CAMBIOS_ABIERTO = !PANEL_CAMBIOS_ABIERTO; aplicarToggleCambios(); }
 function aplicarToggleCambios(){ const d = $('panel-cambios'); if(d) d.classList.toggle('hidden', !PANEL_CAMBIOS_ABIERTO); const b = $('btn-cambios'); if(b) b.textContent = PANEL_CAMBIOS_ABIERTO ? '▾ Ocultar' : '▸ Mostrar'; }
 function renderPanel(){
+  if(typeof iniciarMatriculas === 'function') iniciarMatriculas();
+  if(typeof iniciarCertSolicitudes === 'function') iniciarCertSolicitudes();
   ajustarPeriodosDocente();
   if(esDocente()){ renderPanelDocente(); return; }
   const h2p = document.querySelector('#tab-panel h2'); if(h2p) h2p.textContent = '📊 Panel de control';
@@ -5356,7 +5627,7 @@ async function imprimirConstancia(tipo){
   $('print-area').innerHTML = '<div style="position:relative;width:' + hojaW + ';height:' + hojaH + ';margin:0 auto;font-family:Calibri,Arial,sans-serif;color:#111;overflow:hidden">' +
     '<img src="__MEMBRETE__" alt="" style="position:absolute;inset:0;width:100%;height:100%">' +
     '<div style="position:absolute;inset:0;padding:3.02in 1.02in 1.45in 1.02in;display:flex;flex-direction:column">' + contenido + verifHtml + '</div></div>';
-  if(urlVerif){ try{ const q = document.getElementById('qr-verif'); if(q && window.QRCode) new QRCode(q, { text: urlVerif, width: 60, height: 60 }); }catch(eQr){} }
+  if(urlVerif){ await cargarLib('qrcode'); try{ const q = document.getElementById('qr-verif'); if(q && window.QRCode) new QRCode(q, { text: urlVerif, width: 60, height: 60 }); }catch(eQr){} }
   const imgs = Array.from($('print-area').querySelectorAll('img'));
   await Promise.all(imgs.map(im => im.complete ? Promise.resolve() : new Promise(r => { im.onload = r; im.onerror = r; })));
   window.print();
@@ -7636,19 +7907,61 @@ async function agregarPerfil(){
 }
 function eliminarPerfil(id){ if((typeof MODO_ARCHIVO !== 'undefined' && MODO_ARCHIVO) || (typeof SIMULANDO !== 'undefined' && SIMULANDO)){ alert('En la vista de solo lectura (año archivado o simulación de perfil) no se pueden eliminar perfiles.'); return; } const p = perfiles().find(x=>x.id===id); if(!p) return; if(!confirm('¿Eliminar el perfil de ' + p.nombre + '?')) return; if(PERFILES_BASE.some(b=>b.id===id)){ if(!Array.isArray(DB.perfilesEliminados)) DB.perfilesEliminados = []; if(!DB.perfilesEliminados.includes(id)) DB.perfilesEliminados.push(id); } DB.perfiles = DB.perfiles.filter(x=>x.id!==id); delete CLAVES_VIS[id]; if(FB_DB){ FB_DB.ref('clavesVisibles/' + id).remove().catch(()=>{}); FB_DB.ref('uidPorPerfil/' + id).remove().catch(()=>{}); if(p.usuario) FB_DB.ref('loginMap/' + normNombre(p.usuario).toLowerCase().replace(/\s+/g,'')).remove().catch(()=>{}); } guardar(); renderPerfiles(); }
 
+/* Apertura inmediata con la copia local (2026-12-14): si la sesión se puede
+   restaurar y este equipo ya tiene una copia de los datos en localStorage,
+   la app se muestra de una vez con esa copia (sin esperar la descarga de la
+   nube) y la sincronización por claves actualiza por detrás. El ingreso
+   manual con usuario y clave NO pasa por aquí: en ese momento todavía no
+   hay sesión restaurable en sessionStorage. */
+let APP_TEMPRANO = false;
+try{
+  const tE = localStorage.getItem(LS_KEY); const dE = tE ? JSON.parse(tE) : null;
+  if(sessionStorage.getItem('bol_auth') === '1' && dE && dE.instituto && Array.isArray(dE.cursos) && perfilActual()){
+    mostrarApp(); APP_TEMPRANO = true;
+  }
+}catch(e){}
+
 /* ================= INICIO ================= */
 if(FB_AUTH){
   FB_AUTH.onAuthStateChanged(async user=>{
-    if(!user){ sessionStorage.removeItem('bol_auth'); sessionStorage.removeItem('bol_perfil'); sessionStorage.removeItem('bol_login_ts'); if(window.__ocultarSplash) window.__ocultarSplash(); return; }
+    if(!user){ sessionStorage.removeItem('bol_auth'); sessionStorage.removeItem('bol_perfil'); sessionStorage.removeItem('bol_login_ts'); if(window.__ocultarSplash) window.__ocultarSplash(); if(APP_TEMPRANO){ location.reload(); } return; }
     try{
-      const snap = await FB_DB.ref('eduDB').once('value');
-      const hayNube = !!snap.val();
-      if(hayNube) aplicarDatosNube(snap.val());
+      /* Sincronización por claves (2026-12-14): los listeners por clave hacen
+         la descarga inicial (la base baja UNA sola vez, no dos) y mantienen la
+         app al día. El ingreso espera la clave «perfiles» para validar al
+         usuario; si este equipo ya tenía copia local, la app ya se mostró con
+         ella (apertura inmediata) y la nube solo actualiza por detrás. */
+      escucharNube();
+      let nubeLlego = false, usoCopiaLocal = false;
+      try{
+        nubeLlego = await Promise.race([promesaPerfilesNube(), new Promise(res => setTimeout(() => res(false), 25000))]);
+      }catch(e){ console.error(e); }
+      let hayCopiaLocal = false;
+      try{ const tH = localStorage.getItem(LS_KEY); const dH = tH ? JSON.parse(tH) : null; hayCopiaLocal = !!(dH && dH.instituto && Array.isArray(dH.cursos)); }catch(e){}
+      if(nubeLlego && !hayCopiaLocal){
+        /* Primer ingreso en este equipo: esperar la primera ronda completa
+           para no mostrar ni por un instante los datos de la semilla. */
+        try{ await Promise.race([promesaRondaNube(), new Promise(res => setTimeout(() => res(false), 20000))]); }catch(e){}
+      }
+      if(!nubeLlego){
+        let local = null;
+        try{ const t = localStorage.getItem(LS_KEY); if(t) local = JSON.parse(t); }catch(e){}
+        if(!local || !local.instituto){ try{ const t2 = await idbLeer(IDB_CLAVE); if(t2) local = JSON.parse(t2); }catch(e){} }
+        if(local && local.instituto && Array.isArray(local.cursos)){
+          DB = local; if(!Array.isArray(DB.tareas)) DB.tareas = []; saneamientoNube(); nombresEnMayuscula();
+          capturarHashLocalInicial(); usoCopiaLocal = true;
+        } else {
+          const gb8 = $('gate-btn'); if(gb8) gb8.disabled = false;
+          $('gate-error').textContent = 'La nube está tardando demasiado en responder y este equipo no tiene una copia local de los datos. Revisa tu conexión e inténtalo de nuevo.';
+          try{ await FB_AUTH.signOut(); }catch(e){}
+          return;
+        }
+      }
       PERFILES_BASE.forEach(b=>{ if(b.email){ const p = DB.perfiles.find(x=>x.id===b.id); if(p && !p.email) p.email = b.email; } });
       const correo = (user.email || '').toLowerCase();
       let p = perfiles().find(x=>(x.email || '').toLowerCase() === correo && correo);
       if(!p) p = perfiles().find(x=>{ const b = PERFILES_BASE.find(y=>y.id===x.id); return b && (b.email || '').toLowerCase() === correo && correo; });
-      if(!p){ await FB_AUTH.signOut(); const gb0 = $('gate-btn'); if(gb0) gb0.disabled = false; $('gate-error').textContent = 'Tu cuenta no tiene un perfil activo en la plataforma. Pide al dueño que te lo cree.'; return; }
+      if(!p){ await FB_AUTH.signOut(); const gb0 = $('gate-btn'); if(gb0) gb0.disabled = false; $('gate-error').textContent = 'Tu cuenta no tiene un perfil activo en la plataforma. Pide al dueño que te lo cree.'; if(APP_TEMPRANO){ $('app').classList.add('hidden'); $('gate').classList.remove('hidden'); } return; }
       if(!p.email) p.email = correo;
       if(p.uid !== user.uid) p.uid = user.uid;
       const simReal = sessionStorage.getItem('bol_perfil_real');
@@ -7657,27 +7970,26 @@ if(FB_AUTH){
       if(simReal && !simValida) sessionStorage.removeItem('bol_perfil_real');
       sessionStorage.setItem('bol_auth','1'); sessionStorage.setItem('bol_perfil', simValida ? simId : p.id);
       if(!sessionStorage.getItem('bol_login_ts')) sessionStorage.setItem('bol_login_ts', String(Date.now()));
-      NUBE_LISTA = true;
-      try{ await FB_DB.ref('uidPorPerfil/' + p.id).set(user.uid); }catch(e){}
-      try{ await FB_DB.ref('usuarioPorUid/' + user.uid).set(p.usuario || ''); }catch(e){}
+      /* NUBE_LISTA la enciende la sincronización por claves al completar la primera ronda. */
+      try{ await conTopeIngreso(FB_DB.ref('uidPorPerfil/' + p.id).set(user.uid), 10000); }catch(e){}
+      try{ await conTopeIngreso(FB_DB.ref('usuarioPorUid/' + user.uid).set(p.usuario || ''), 10000); }catch(e){}
       if(!p.info) p.info = {};
       if(!p.info.correo && p.email) p.info.correo = p.email;
       let claveEfectiva = window._ultimaClave || null;
       try{
-        const pend = await FB_DB.ref('pendientes/' + user.uid).once('value');
-        const pv = pend.val();
+        const pend = await conTopeIngreso(FB_DB.ref('pendientes/' + user.uid).once('value'), 15000);
+        const pv = (pend && pend !== '__TOPE__') ? pend.val() : null;
         if(pv && pv.clave){ try{ await user.updatePassword(pv.clave); claveEfectiva = pv.clave; }catch(e){ console.error(e); } try{ await FB_DB.ref('pendientes/' + user.uid).remove(); }catch(e){} try{ await FB_DB.ref('clavesPendientes/' + p.id).remove(); delete CLAVES_PEND[p.id]; }catch(e){} }
       }catch(e){ console.error(e); }
       if(claveEfectiva){ try{ await FB_DB.ref('clavesVisibles/' + p.id).set(claveEfectiva); }catch(e){} }
       window._ultimaClave = null;
-      if(p.rol === 'owner'){ try{ const cv = await FB_DB.ref('clavesVisibles').once('value'); CLAVES_VIS = cv.val() || {}; }catch(e){} try{ const cp = await FB_DB.ref('clavesPendientes').once('value'); CLAVES_PEND = cp.val() || {}; }catch(e){} }
+      if(p.rol === 'owner'){ try{ const cv = await conTopeIngreso(FB_DB.ref('clavesVisibles').once('value'), 15000); CLAVES_VIS = (cv && cv !== '__TOPE__') ? (cv.val() || {}) : {}; }catch(e){} try{ const cp = await conTopeIngreso(FB_DB.ref('clavesPendientes').once('value'), 15000); CLAVES_PEND = (cp && cp !== '__TOPE__') ? (cp.val() || {}) : {}; }catch(e){} }
       guardar();
-      escucharNube();
-      iniciarMatriculas();
-      iniciarCertSolicitudes();
+      programarMatriCert();
       mostrarApp();
       $('gate-error').textContent = '';
-    }catch(err){ console.error(err); if(window.__ocultarSplash) window.__ocultarSplash(); const gb1 = $('gate-btn'); if(gb1) gb1.disabled = false; $('gate-error').textContent = 'Error conectando con la nube. Revisa tu conexión e inténtalo de nuevo.'; }
+      if(usoCopiaLocal){ setTimeout(()=>{ if(window.mostrarToast) window.mostrarToast('Ingresaste con la copia guardada en este equipo porque la nube está respondiendo muy lento. Tus cambios se guardan aquí y se suben solos en cuanto la nube responda.', 'error'); }, 700); }
+    }catch(err){ console.error(err); if(window.__ocultarSplash) window.__ocultarSplash(); if(APP_TEMPRANO){ $('app').classList.add('hidden'); $('gate').classList.remove('hidden'); } const gb1 = $('gate-btn'); if(gb1) gb1.disabled = false; $('gate-error').textContent = 'Error conectando con la nube. Revisa tu conexión e inténtalo de nuevo.'; }
   });
 }
 else if(sessionStorage.getItem('bol_auth')==='1' && perfilActual()){ mostrarApp(); }
